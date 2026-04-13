@@ -16,6 +16,7 @@ export type AdbResult = {
 const DEFAULT_TIMEOUT_MS = 20_000;
 const DEFAULT_SCREENSHOT_TIMEOUT_MS = 30_000;
 const DEFAULT_TYPE_TIMEOUT_MS = 30_000;
+const DEFAULT_UI_DUMP_TIMEOUT_MS = 25_000;
 
 function adbCommandArgs(args: string[]) {
   const serial = process.env.DROIDRUN_SERIAL || process.env.ANDROID_SERIAL || "";
@@ -68,6 +69,45 @@ function encodeInputText(text: string) {
   return text.replace(/ /g, "%s");
 }
 
+function compactUiDumpXml(xml: string) {
+  const keepAttrs = new Set([
+    "index",
+    "text",
+    "resource-id",
+    "class",
+    "package",
+    "content-desc",
+    "checkable",
+    "checked",
+    "clickable",
+    "enabled",
+    "focused",
+    "scrollable",
+    "long-clickable",
+    "password",
+    "selected",
+    "bounds",
+  ]);
+
+  const compact = xml.replace(/<node\b([^>]*)>/g, (full, attrBlock) => {
+    const attrs: Array<[string, string]> = [];
+    const attrRegex = /([a-zA-Z0-9_-]+)="([^"]*)"/g;
+    let match: RegExpExecArray | null = null;
+    while ((match = attrRegex.exec(attrBlock)) !== null) {
+      const key = match[1];
+      const value = match[2];
+      if (!keepAttrs.has(key)) continue;
+      if (value === "" && !["text", "resource-id", "content-desc"].includes(key)) continue;
+      attrs.push([key, value]);
+    }
+    if (attrs.length === 0) return "<node>";
+    const joined = attrs.map(([k, v]) => `${k}="${v}"`).join(" ");
+    return `<node ${joined}>`;
+  });
+
+  return compact;
+}
+
 export async function adb_devices() {
   const res = await runAdb(["devices", "-l"], 10_000, { useSerial: false });
   if (!res.ok) return { ...res, devices: [] };
@@ -116,23 +156,62 @@ export async function adb_keyevent(input: { key?: "HOME" | "BACK" | "RECENTS" | 
 
 export async function adb_ui_dump_xml(input: { compressed?: boolean }) {
   const dumpPath = "/sdcard/uidump.xml";
-  const baseArgs = ["shell", "uiautomator", "dump"] as string[];
-  if (input?.compressed) baseArgs.push("--compressed");
-  baseArgs.push(dumpPath);
+  const maxBytes = Number(process.env.CLAW_MOBILE_UI_DUMP_MAX_BYTES || DEFAULT_MAX_OUTPUT_BYTES);
+  const resolvedMaxBytes = Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : DEFAULT_MAX_OUTPUT_BYTES;
 
-  let dumpRes = await runAdb(baseArgs, 25_000);
-  if (!dumpRes.ok && input?.compressed) {
-    const combined = `${dumpRes.stdout}\n${dumpRes.stderr}`;
+  // Fast path: single ADB round-trip via exec-out.
+  // This removes the legacy dump+cat two-command overhead.
+  let streamArgs = ["exec-out", "uiautomator", "dump"] as string[];
+  if (input?.compressed) streamArgs.push("--compressed");
+  streamArgs.push("/dev/tty");
+  let streamRes = await runAdb(streamArgs, DEFAULT_UI_DUMP_TIMEOUT_MS);
+  if (!streamRes.ok && input?.compressed) {
+    const combined = `${streamRes.stdout}\n${streamRes.stderr}`;
     if (/unknown|unsupported|invalid/i.test(combined)) {
-      dumpRes = await runAdb(["shell", "uiautomator", "dump", dumpPath], 25_000);
+      streamRes = await runAdb(["exec-out", "uiautomator", "dump", "/dev/tty"], DEFAULT_UI_DUMP_TIMEOUT_MS);
     }
   }
-  if (!dumpRes.ok) return { ...dumpRes, xml: "" };
 
-  const catRes = await runAdb(["shell", "cat", dumpPath], 25_000);
-  if (!catRes.ok) return { ...catRes, xml: "" };
+  // Fallback for vendor-specific devices where exec-out stream is unreliable.
+  if (!streamRes.ok) {
+    const baseArgs = ["shell", "uiautomator", "dump"] as string[];
+    if (input?.compressed) baseArgs.push("--compressed");
+    baseArgs.push(dumpPath);
 
-  return { ...catRes, xml: truncateString(catRes.stdout, DEFAULT_MAX_OUTPUT_BYTES) };
+    let dumpRes = await runAdb(baseArgs, DEFAULT_UI_DUMP_TIMEOUT_MS);
+    if (!dumpRes.ok && input?.compressed) {
+      const combined = `${dumpRes.stdout}\n${dumpRes.stderr}`;
+      if (/unknown|unsupported|invalid/i.test(combined)) {
+        dumpRes = await runAdb(["shell", "uiautomator", "dump", dumpPath], DEFAULT_UI_DUMP_TIMEOUT_MS);
+      }
+    }
+    if (!dumpRes.ok) return { ...dumpRes, xml: "", raw_xml_bytes: 0, filtered_xml_bytes: 0 };
+
+    const catRes = await runAdb(["shell", "cat", dumpPath], DEFAULT_UI_DUMP_TIMEOUT_MS);
+    if (!catRes.ok) return { ...catRes, xml: "", raw_xml_bytes: 0, filtered_xml_bytes: 0 };
+
+    const rawXml = catRes.stdout;
+    const compacted = compactUiDumpXml(rawXml);
+    return {
+      ...catRes,
+      xml: truncateString(compacted, resolvedMaxBytes),
+      raw_xml_bytes: Buffer.byteLength(rawXml, "utf8"),
+      filtered_xml_bytes: Buffer.byteLength(compacted, "utf8"),
+      xml_compacted: true,
+      fast_path: false,
+    };
+  }
+
+  const rawXml = streamRes.stdout;
+  const compacted = compactUiDumpXml(rawXml);
+  return {
+    ...streamRes,
+    xml: truncateString(compacted, resolvedMaxBytes),
+    raw_xml_bytes: Buffer.byteLength(rawXml, "utf8"),
+    filtered_xml_bytes: Buffer.byteLength(compacted, "utf8"),
+    xml_compacted: true,
+    fast_path: true,
+  };
 }
 
 export async function adb_screenshot(input?: { timeoutMs?: number }) {

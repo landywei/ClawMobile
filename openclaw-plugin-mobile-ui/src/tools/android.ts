@@ -118,6 +118,10 @@ export async function android_ui_dump() {
       stderr: res.stderr,
       xml: res.xml,
       source: "adb_ui_dump_xml" as const,
+      raw_xml_bytes: (res as any).raw_xml_bytes,
+      filtered_xml_bytes: (res as any).filtered_xml_bytes,
+      xml_compacted: (res as any).xml_compacted,
+      fast_path: (res as any).fast_path,
       ...(!res.ok && res.stdout
         ? { stdout_snip: truncateString(res.stdout) }
         : {}),
